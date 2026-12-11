@@ -2,7 +2,7 @@ use super::pool;
 use super::pool::{Endpoint, SqlFlavor, Version};
 use crate::error::PluginError;
 use crate::es::models::{EsqlResponse, Index, IndexMapping, SearchResponse, SqlResponse};
-use crate::handlers::models::Query;
+use crate::handlers::models::{Query, QueryMode};
 use crate::utils::identifiers;
 use elasticsearch::http::headers::HeaderMap;
 use elasticsearch::http::request::JsonBody;
@@ -190,33 +190,8 @@ impl Client {
     ///   "track_total_hits": -1
     /// }
     pub async fn search(self, query: Query) -> Result<SearchResponse, PluginError> {
-        let (header, body) = query.body.split_once('\n').unwrap_or((&query.body, ""));
-
-        let (method, path) = header
-            .split_once(char::is_whitespace)
-            .map(|(m, p)| (m.trim(), p.trim()))
-            .ok_or_else(|| PluginError::invalid_params("Invalid request line"))?;
-
-        let method = match method.to_ascii_uppercase().as_str() {
-            "GET" => Method::Get,
-            "POST" => Method::Post,
-            other => {
-                return Err(PluginError::invalid_params(format!(
-                    "Unsupported HTTP method: {other}. Only GET and POST are supported."
-                )))
-            }
-        };
-
-        let url = Url::parse(&format!("http://localhost{path}")) // Assume path already have /
-            .map_err(|e| PluginError::invalid_params(format!("Invalid path: {e}")))?;
-
+        let (method, url, body) = search_request(&query.body)?;
         let path = url.path();
-
-        if !(path == "/_search" || path.ends_with("/_search")) {
-            return Err(PluginError::invalid_params(format!(
-                "Unsupported path: {path}. Only '/_search' and '/<index>/_search' are supported."
-            )));
-        }
 
         let query_params: Vec<(String, String)> = url
             .query_pairs()
@@ -285,6 +260,63 @@ fn sql_body(statement: &str, version: Option<Version>, limit: Option<usize>) -> 
     body
 }
 
+/// Split a `#!rest` body into its request line and JSON body, accepting only
+/// what [`Client::search`] sends: `GET` or `POST` to a path that is or ends in
+/// `/_search`.
+fn search_request(text: &str) -> Result<(Method, Url, &str), PluginError> {
+    let (header, body) = text.split_once('\n').unwrap_or((text, ""));
+
+    let (method, path) = header
+        .split_once(char::is_whitespace)
+        .map(|(m, p)| (m.trim(), p.trim()))
+        .ok_or_else(|| PluginError::invalid_params("Invalid request line"))?;
+
+    let method = match method.to_ascii_uppercase().as_str() {
+        "GET" => Method::Get,
+        "POST" => Method::Post,
+        other => {
+            return Err(PluginError::invalid_params(format!(
+                "Unsupported HTTP method: {other}. Only GET and POST are supported."
+            )))
+        }
+    };
+
+    let url = Url::parse(&format!("http://localhost{path}")) // Assume path already have /
+        .map_err(|e| PluginError::invalid_params(format!("Invalid path: {e}")))?;
+
+    let path = url.path();
+    if !(path == "/_search" || path.ends_with("/_search")) {
+        return Err(PluginError::invalid_params(format!(
+            "Unsupported path: {path}. Only '/_search' and '/<index>/_search' are supported."
+        )));
+    }
+
+    Ok((method, url, body))
+}
+
+/// What Tabularis's read-only gates should make of a query: `"select"` for
+/// what [`crate::handlers::query::execute_query`] would run as a read,
+/// `"unknown"` for everything else, which those gates block or ask about.
+///
+/// It applies the same guards the executor does, without a request:
+/// `#!rest` goes through [`search_request`]; SQL goes through
+/// [`is_read_statement`] whichever flavour runs it, since telling X-Pack from
+/// NLPchina needs the server version and X-Pack SQL cannot write anyway;
+/// ES|QL cannot write.
+pub fn classify(query: &Query) -> &'static str {
+    let read = match query.mode {
+        QueryMode::Rest => search_request(&query.body).is_ok(),
+        QueryMode::Esql => !query.body.trim().is_empty(),
+        QueryMode::None | QueryMode::Sql => is_read_statement(&query.body),
+    };
+
+    if read {
+        "select"
+    } else {
+        "unknown"
+    }
+}
+
 /// Whether a statement only reads, judged by its first word. Anything else,
 /// including a statement that opens with a comment, counts as a write.
 fn is_read_statement(statement: &str) -> bool {
@@ -300,7 +332,6 @@ fn is_read_statement(statement: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handlers::models::QueryMode;
 
     #[derive(Debug)]
     struct TestCase {

@@ -45,6 +45,18 @@ pub async fn ping(id: Value, params: &Value) -> Value {
     test_connection(id, params).await
 }
 
+/// Tabularis's `classify_query`: `{"kind": "select"}` for a query
+/// `execute_query` runs as a read, `{"kind": "unknown"}` otherwise. It sends
+/// nothing to Elasticsearch.
+pub fn classify_query(id: Value, params: &Value) -> Value {
+    let kind = match extractor::extract_query(params) {
+        Some(text) => es::client::classify(&Query::from(text)),
+        None => "unknown",
+    };
+
+    ok_response(id, json!({ "kind": kind }))
+}
+
 pub async fn execute_query(id: Value, params: &Value) -> Value {
     let endpoint = match extractor::extract_endpoint(params) {
         Some(endpoint) => endpoint,

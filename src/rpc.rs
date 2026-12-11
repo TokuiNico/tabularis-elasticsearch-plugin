@@ -44,6 +44,7 @@ pub async fn handle_line(line: &str) -> Value {
 
         // // Query execution — critical but needs a real driver.
         "execute_query" => handlers::query::execute_query(id, &params).await,
+        "classify_query" => handlers::query::classify_query(id, &params),
         // "explain_query" => handlers::query::explain_query(id, &params).await,
 
         // // CRUD.
@@ -103,6 +104,41 @@ mod tests {
             let resp = handle_line(line).await;
 
             assert_eq!(resp["result"], json!([]), "{resp}");
+        })
+    }
+
+    /// Tabularis's read-only gates ask `classify_query` before running a
+    /// query and only let `select` through. A query is `select` exactly when
+    /// `execute_query` would run it as a read; the driver refuses the rest,
+    /// so they must not pass as reads either.
+    #[test]
+    fn classify_query_marks_only_what_the_driver_runs_as_a_read() {
+        crate::test_support::block_on(async {
+            let cases = [
+                ("#!rest\nPOST /x/_search\n{\"size\":0}", "select"),
+                ("#!rest\nGET /_search", "select"),
+                ("#!rest\nDELETE /x", "unknown"),
+                ("#!rest\nPOST /x/_doc\n{\"a\":1}", "unknown"),
+                ("#!rest\nPOST /x/_delete_by_query\n{}", "unknown"),
+                ("SELECT * FROM \"x\"", "select"),
+                ("#!sql\nSHOW TABLES", "select"),
+                ("DELETE FROM x WHERE a = 1", "unknown"),
+                ("#!esql\nFROM x | LIMIT 1", "select"),
+            ];
+
+            for (query, kind) in cases {
+                let line = json!({
+                    "jsonrpc": "2.0",
+                    "method": "classify_query",
+                    "params": {"params": {"database": "http://127.0.0.1:1"}, "query": query},
+                    "id": 1,
+                })
+                .to_string();
+
+                let resp = handle_line(&line).await;
+
+                assert_eq!(resp["result"], json!({ "kind": kind }), "{query:?}: {resp}");
+            }
         })
     }
 }

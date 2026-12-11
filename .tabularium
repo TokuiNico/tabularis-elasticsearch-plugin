@@ -1,7 +1,7 @@
 {
   "name": "elasticsearch",
   "engine": "elasticsearch",
-  "version": "0.1.5+thingnario.1",
+  "version": "0.1.5+thingnario.2",
   "description": "Browse Elasticsearch indices, inspect mappings, and run queries directly from Tabularis.",
   "category": "search",
   "kind": "driver",
@@ -36,6 +36,7 @@
     "create_foreign_keys": false,
     "manage_tables": false,
     "readonly": true,
+    "query_classification": true,
     "connection_string_example": "http://elastic:elastic@localhost:9200"
   },
   "ui_extensions": [

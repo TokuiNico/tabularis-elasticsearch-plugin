@@ -96,6 +96,49 @@ impl ExecuteQueryResponse {
     }
 }
 
+impl ExecuteQueryResponse {
+    /// Lay out a `#!rest` response as a table:
+    ///
+    /// - a search response (`hits.hits`) as [`From<SearchResponse>`] does;
+    /// - an array (`_cat/...?format=json`) as one row per element;
+    /// - any other object (`_count`, `_mapping`) as one row of its top-level
+    ///   fields;
+    /// - text (`_cat` without `format=json`) as one row per line.
+    pub fn from_rest(resp: Value) -> Self {
+        if resp.pointer("/hits/hits").is_some_and(Value::is_array) {
+            if let Ok(search) = serde_json::from_value::<SearchResponse>(resp.clone()) {
+                return Self::from(search);
+            }
+        }
+
+        let cells = |value: Value| -> table::Cells {
+            match value {
+                Value::Object(fields) => fields.into_iter().collect(),
+                other => vec![("value".to_string(), other)],
+            }
+        };
+
+        let rows = match resp {
+            Value::Array(items) => items.into_iter().map(cells).collect(),
+            Value::String(text) => text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| vec![("response".to_string(), Value::from(line))])
+                .collect(),
+            other => vec![cells(other)],
+        };
+        let (columns, rows) = table::tabulate(rows);
+
+        Self {
+            affected_rows: rows.len(),
+            execution_time_ms: 0,
+            columns,
+            rows,
+            truncated: false,
+        }
+    }
+}
+
 impl From<SqlResponse> for ExecuteQueryResponse {
     fn from(t: SqlResponse) -> Self {
         let affected_rows = t.rows.len();
@@ -328,5 +371,57 @@ mod tests {
 
         assert_eq!(columns, vec!["a", "b"]);
         assert_eq!(json!(rows), json!([[1, null], [2, "x"]]));
+    }
+
+    /// A `#!rest` response becomes a table whatever endpoint answered it.
+    /// Cases: a search (one row per hit), `_cat/indices?format=json` (one row
+    /// per element), `_count` (one row of its fields), `_mapping` (a nested
+    /// object stays a JSON cell), `_cat` text (one row per line), `HEAD`.
+    #[test]
+    fn rest_responses_become_rows() {
+        let cases = [
+            (
+                "search",
+                json!({"took":1,"timed_out":false,"_shards":{"total":1,"successful":1,"skipped":0,"failed":0},"hits":{"max_score":1.0,"hits":[{"_index":"posts","_id":"1","_score":1.0,"_source":{"author":"a"}}]}}),
+                vec!["author"],
+                json!([["a"]]),
+            ),
+            (
+                "cat indices",
+                json!([{"index":"a","docs.count":"1"},{"index":"b","docs.count":"2"}]),
+                vec!["docs.count", "index"],
+                json!([["1", "a"], ["2", "b"]]),
+            ),
+            (
+                "count",
+                json!({"count":3,"_shards":{"total":1}}),
+                vec!["_shards", "count"],
+                json!([[{"total":1}, 3]]),
+            ),
+            (
+                "mapping",
+                json!({"posts":{"mappings":{}}}),
+                vec!["posts"],
+                json!([[{"mappings":{}}]]),
+            ),
+            (
+                "cat text",
+                json!("green open a\ngreen open b\n"),
+                vec!["response"],
+                json!([["green open a"], ["green open b"]]),
+            ),
+            (
+                "head",
+                json!({"status":200}),
+                vec!["status"],
+                json!([[200]]),
+            ),
+        ];
+
+        for (name, resp, want_columns, want_rows) in cases {
+            let got = ExecuteQueryResponse::from_rest(resp);
+            assert_eq!(got.columns, want_columns, "{name}");
+            assert_eq!(json!(got.rows), want_rows, "{name}");
+        }
     }
 }

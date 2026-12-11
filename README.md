@@ -42,7 +42,14 @@ POST /post_index/_search
 {"query":{"match_all":{}},"fields":[{"field":"id"},{"field":"content"}],"sort":[{"_doc":{"order":"asc"}}],"track_total_hits":-1,"_source":true}
 ```
 
-The first line must contain the HTTP method and endpoint. The remaining content is sent as the request body. Only `GET` and `POST` to `/_search` or `/<index>/_search` are accepted.
+The first line must contain the HTTP method and endpoint. The remaining content is sent as the request body (one JSON object per line for `_msearch`). The driver only sends requests that read:
+
+- `GET` and `HEAD` to any path, such as `GET /_cat/indices?format=json` or `GET /<index>/_mapping`.
+- `POST` only to read-only endpoints: `_search`, `_msearch`, `_count`, `_mget`, `_explain`, `_validate/query`, `_field_caps`, `_termvectors`, `_mtermvectors`, `_analyze`, `_search/template`, `_msearch/template`, `_render/template`, `_search/scroll`, `_rank_eval`, `_sql`, `_sql/translate`, `_xpack/sql` and `_query`.
+- No `PUT`, `DELETE` or `PATCH`, and no path with `..`, `//` or their percent-encoded forms.
+- Through the SQL plugins (`_sql`), only `SELECT`, `SHOW` and `DESCRIBE` statements.
+
+A search answer is shown one row per hit (or per aggregation bucket), an array such as `_cat` output one row per element, and any other object as one row of its top-level fields.
 
 A search with `aggs` (or a SQL `GROUP BY`/`COUNT(*)` on a server older than 6.3, which runs through the NLPchina `sql` plugin) is shown as one row per innermost bucket: the bucket keys, then the metrics.
 

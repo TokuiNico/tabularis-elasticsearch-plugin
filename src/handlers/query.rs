@@ -115,8 +115,8 @@ impl QueryExecutor {
     ) -> Result<ExecuteQueryResponse, PluginError> {
         match self.query.mode {
             QueryMode::Rest => {
-                let resp = client.search(self.query.clone()).await;
-                resp.map(ExecuteQueryResponse::from)
+                let resp = client.rest(self.query.clone()).await;
+                resp.map(ExecuteQueryResponse::from_rest)
             }
             QueryMode::Esql => {
                 let resp = client.execute_esql(self.query.clone()).await;
@@ -168,6 +168,61 @@ mod tests {
                     "{name}: {resp}"
                 );
                 assert_eq!(resp["result"]["truncated"], true, "{name}");
+            }
+        })
+    }
+
+    /// `#!rest` reads beyond `_search` come back as tables. The `posts` index
+    /// holds 3 documents.
+    /// Cases: `_cat/indices`, `_count`, `_mapping`, `_msearch` (NDJSON body),
+    /// `HEAD` on an index.
+    #[test]
+    fn execute_query_runs_rest_reads() {
+        crate::test_support::block_on(async {
+            let cases = [
+                (
+                    "cat json",
+                    "GET /_cat/indices/posts?format=json",
+                    "index",
+                    json!("posts"),
+                ),
+                (
+                    "count",
+                    "POST /posts/_count\n{\"query\":{\"match_all\":{}}}",
+                    "count",
+                    json!(3),
+                ),
+                ("mapping", "GET /posts/_mapping", "posts", Value::Null),
+                (
+                    "msearch",
+                    "POST /posts/_msearch\n{}\n{\"size\":0}\n",
+                    "responses",
+                    Value::Null,
+                ),
+                ("head", "HEAD /posts", "status", json!(200)),
+            ];
+
+            for (name, request, column, value) in cases {
+                let params = json!({
+                    "params": { "database": "http://elastic:secret@123@localhost:9200" },
+                    "query": format!("#!rest\n{request}"),
+                });
+
+                let resp = execute_query(json!(1), &params).await;
+
+                let columns = resp["result"]["columns"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let at = columns.iter().position(|c| c == column);
+                assert!(at.is_some(), "{name}: {resp}");
+                if !value.is_null() {
+                    assert_eq!(
+                        resp["result"]["rows"][0][at.unwrap()],
+                        value,
+                        "{name}: {resp}"
+                    );
+                }
             }
         })
     }

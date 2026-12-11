@@ -66,17 +66,23 @@ Tabularis sends the query text as a single string; the plugin infers how to run 
 |---|---|---|
 | _(none)_ or `#!sql` | `Sql` / `None` | By server version (`SqlFlavor::for_version`): ≥ 6.3 `Client::execute_sql` — X-Pack SQL (`_sql`); < 6.3 `Client::execute_nlpchina_sql` — the NLPchina `sql` plugin, which answers with a search response |
 | `#!esql` | `Esql` | `Client::execute_esql` — ES\|QL (`_esql`) |
-| `#!rest` | `Rest` | `Client::search` — raw REST, first line is `METHOD /path`, rest is the JSON body |
+| `#!rest` | `Rest` | `Client::rest` — raw REST, first line is `METHOD /path`, rest is the JSON body (NDJSON for `_msearch`) |
 
-The driver is read-only on its own, independent of Tabularis's read-only mode: X-Pack SQL and ES|QL cannot write; `Client::search` only allows `GET`/`POST` to paths that are or end in `/_search` — it's not a general REST passthrough; and since the NLPchina plugin also runs `DELETE`, `execute_nlpchina_sql` only sends statements whose first word is `SELECT`/`SHOW`/`DESCRIBE`/`DESC`.
+The driver is read-only on its own, independent of Tabularis's read-only mode: X-Pack SQL and ES|QL cannot write; since the NLPchina plugin also runs `DELETE`, `execute_nlpchina_sql` only sends statements whose first word is `SELECT`/`SHOW`/`DESCRIBE`/`DESC`; and `Client::rest` sends only what `rest_request` accepts as a read:
+
+- The path must be plain: no `..`, `.` or empty segment (`//`, trailing `/`), no `\`, also when percent-encoded. The query string is not part of this check.
+- `GET` and `HEAD` go to any such path; Elasticsearch does not change state on them.
+- `POST` goes only to the read-only endpoints in `READ_ONLY_POST` (`_search`, `_msearch`, `_count`, `_mget`, `_explain`, `_validate/query`, `_field_caps`, `_termvectors`, `_mtermvectors`, `_analyze`, the search templates, `_search/scroll`, `_rank_eval`, `_sql`, `_xpack/sql`, `_query`), after at most three target segments that do not start with `_`. Elasticsearch takes `POST` for writes too, and on ES 8 `POST /<index>/_doc/_search` indexes a document with id `_search`. Endpoints that open something on the server (`_async_search`, `_pit`) are left out.
+- `PUT`, `DELETE`, `PATCH` and any other method are refused.
+- A path through the SQL plugins (a `_sql` or `_nlpcn` segment) carries only read statements, in the `sql` parameter or the body, whatever the method: the NLPchina plugin runs `DELETE` even on `GET`.
 
 Tabularis's read-only gates (MCP read-only mode, approval, read-only connections) ask the driver about each query through `classify_query`, because the manifest declares `capabilities.query_classification` (without it the host reads `#!rest` as SQL and blocks it). `es::client::classify` answers `select` exactly for what the guards above let through, reusing them without a request, and `unknown` for the rest; SQL is judged by its first word whichever flavour runs it. Keep it in step with those guards: a guard that loosens without `classify` following blocks reads, and `classify` loosening alone lets the host skip its gates for queries the driver then refuses.
 
 X-Pack SQL rejects a whole query when any selected field holds an array ("Arrays (returned by [x]) are not supported"). From 6.7 on, `execute_sql` sends `field_multi_value_leniency: true`, so such a field shows its first value; the full array is only visible through `#!rest`.
 
-`execute_query` caps the result at the `limit` Tabularis sends (the MCP `run_query` limit, or the editor's page size) and sets `truncated` when rows were left out; `page` is ignored. Only X-Pack SQL can ask the server for fewer rows (`fetch_size`); when rows remain it gets a cursor back, which `execute_sql` closes at once since the plugin never fetches the next page. The other modes return the server's own default amount (ES|QL 1000 rows, NLPchina 200 hits, a search its `size`) and are cut afterwards.
+`execute_query` caps the result at the `limit` Tabularis sends (the MCP `run_query` limit, or the editor's page size) and sets `truncated` when rows were left out; `page` is ignored. Only X-Pack SQL can ask the server for fewer rows (`fetch_size`); when rows remain it gets a cursor back, which `execute_sql` closes at once since the plugin never fetches the next page. The other modes return the server's own default amount (ES|QL 1000 rows, NLPchina 200 hits, a search its `size`, any other `#!rest` read all it answers) and are cut afterwards.
 
-A `SearchResponse` (NLPchina SQL and `#!rest`) becomes a table in `handlers::table`: with non-empty `aggregations`, one row per innermost bucket (bucket keys outer to inner, then the metrics; `doc_count` when a bucket has no metric); otherwise one row per hit, under the union of the fields of every hit. `handlers::query::QueryExecutor::execute` matches on `QueryMode` and converts each ES response type (`SqlResponse` / `EsqlResponse` / `SearchResponse`) into the driver-agnostic `ExecuteQueryResponse` (`columns`, `rows`, `affected_rows`, `execution_time_ms`) via `From` impls in `handlers::models`.
+A `SearchResponse` (NLPchina SQL, and a `#!rest` answer with `hits.hits`) becomes a table in `handlers::table`: with non-empty `aggregations`, one row per innermost bucket (bucket keys outer to inner, then the metrics; `doc_count` when a bucket has no metric); otherwise one row per hit, under the union of the fields of every hit. `handlers::query::QueryExecutor::execute` matches on `QueryMode` and converts each ES response type (`SqlResponse` / `EsqlResponse` / `SearchResponse`) into the driver-agnostic `ExecuteQueryResponse` (`columns`, `rows`, `affected_rows`, `execution_time_ms`) via `From` impls in `handlers::models`. Any other `#!rest` answer goes through `ExecuteQueryResponse::from_rest`: an array (`_cat/...`) is one row per element, an object (`_count`, `_mapping`) one row of its top-level fields, text one row per line, and `HEAD` a single `status`.
 
 ### Module layout
 
@@ -84,7 +90,7 @@ A `SearchResponse` (NLPchina SQL and `#!rest`) becomes a table in `handlers::tab
 - `src/rpc.rs` — method-name → handler dispatch table, `ok_response`/`error_response` helpers
 - `src/models.rs` — `ConnectionParams` (mostly unused, see above) and `inner_params` helper
 - `src/error.rs` — `PluginError`/`ErrorCode` (JSON-RPC error codes); no `anyhow`/`thiserror` by design, keep deps light
-- `src/es/client.rs` — `Client`, one method per ES operation (ping, cat indices, get mapping, SQL/ES\|QL/search, SQL translate)
+- `src/es/client.rs` — `Client`, one method per ES operation (ping, cat indices, get mapping, SQL/ES\|QL/REST, SQL translate) and the `#!rest` read-only guard `rest_request`
 - `src/es/pool.rs` — global transport cache (see above)
 - `src/es/models.rs` — `serde` shapes for ES API responses (`Hit`, `SearchResponse`, `SqlResponse`, `IndexMapping`, ...)
 - `src/handlers/query.rs` — `test_connection`/`ping` (currently just pings ES — no deeper validation) and `execute_query`
